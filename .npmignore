@@ -1,10 +1,6 @@
 .idea
+.husky/
 scripts/
 tests/
-.eslintignore
-.eslintrc.js
-.huskyrc
-.mocharc.yml
-.npmignore
-.husky/
-example/
+eslint.config.mjs
+tsconfig.json
