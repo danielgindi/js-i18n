@@ -5,7 +5,7 @@ const DATE_FORMAT_REGEX = /d{1,4}|M{1,4}|yy(?:yy)?|([HhmsTt])\1?|[LloSZq]|f{1,7}
 const DATE_TIMEZONE_REGEX = /\b(?:[PMCEA][SDP]T|[a-zA-Z ]+ (?:Standard|Daylight|Prevailing) Time|(?:GMT|UTC)?(?:[-+]\d{4})?)\b/g;
 const DATE_TIMEZONE_CLIP_REGEX = /[^-+\dA-Z]/g;
 
-type FlagMap = {
+export type FlagMap = {
     d: (d: Date) => number;
     D: (d: Date) => number;
     M: (d: Date) => number;
@@ -20,9 +20,19 @@ type FlagMap = {
     q: (d: Date) => number;
 };
 
-type Culture = Record<string, any>;
-type DateFlagFormatter = (o: Date, fmap: FlagMap, culture: Culture) => string | number;
+export type Culture = Record<string, any>;
+export type DateFlagFormatter = (o: Date, fmap: FlagMap, culture: Culture) => string | number;
 type DateParserFactory = (c: Culture, s?: boolean) => string | [string, boolean];
+
+// Formatting has always read `weekdays`, and parsing `days`.
+// Each side keeps its own key first and falls back to the other, so one calendar object serves both.
+const formatWeekdays = (c: Culture, short: boolean): string[] => short ?
+    c['weekdays_short'] || c['days_short'] :
+    c['weekdays'] || c['days'];
+
+const parseWeekdays = (c: Culture, short: boolean): string[] => short ?
+    c['days_short'] || c['weekdays_short'] :
+    c['days'] || c['weekdays'];
 
 const DATE_FLAG_SUBMAP_LOCAL: FlagMap = {
     'd': d => d.getDate(),
@@ -77,9 +87,9 @@ const DATE_FLAG_MAP: Record<string, DateFlagFormatter> = {
 
     'dd': (o, fmap) => padLeft(fmap.d(o), 2, '0'),
 
-    'ddd': (o, fmap, culture) => culture['weekdays_short'][fmap.D(o)],
+    'ddd': (o, fmap, culture) => formatWeekdays(culture, true)[fmap.D(o)],
 
-    'dddd': (o, fmap, culture) => culture['weekdays'][fmap.D(o)],
+    'dddd': (o, fmap, culture) => formatWeekdays(culture, false)[fmap.D(o)],
 
     'M': (o, fmap) => fmap.M(o) + 1,
 
@@ -178,7 +188,7 @@ const DATE_FLAG_MAP: Record<string, DateFlagFormatter> = {
 
     'tt': (o, fmap, culture) => fmap.H(o) < 12 ?
         culture['am_lower'] || 'am' :
-        culture['am_lower'] || 'pm',
+        culture['pm_lower'] || 'pm',
 
     'T': (o, fmap, culture) => fmap.H(o) < 12 ?
         culture['am_short_upper'] || 'A' :
@@ -217,8 +227,8 @@ const DATE_PARSER_MAP: Record<string, DateParserFactory> = {
     'MMM': (c) => arrayToRegex(c['months_short']),
     'MM': (c, s) => s ? '[0-9]{2}' : '[0-9]{1,2}',
     'M': () => '[0-9]{1,2}',
-    'dddd': (c) => arrayToRegex(c['days']),
-    'ddd': (c) => arrayToRegex(c['days_short']),
+    'dddd': (c) => arrayToRegex(parseWeekdays(c, false)),
+    'ddd': (c) => arrayToRegex(parseWeekdays(c, true)),
     'dd': (c, s) => s ? '[0-9]{2}' : '[0-9]{1,2}',
     'd': () => '[0-9]{1,2}',
     'HH': (c, s) => s ? '[0-9]{2}' : '[0-9]{1,2}',

@@ -77,7 +77,7 @@ import { execSync } from 'node:child_process';
             }),
         ],
     }, {
-        dest: 'dist/i18n.cjs.js',
+        dest: 'dist/i18n.cjs', // .cjs: the package is "type": "module", so .js would load as ESM
         sourceMap: true,
         outputFormat: 'cjs',
         outputExports: 'default',
@@ -95,7 +95,7 @@ import { execSync } from 'node:child_process';
             }),
         ],
     }, {
-        dest: 'dist/i18n.cjs.min.js',
+        dest: 'dist/i18n.min.cjs',
         sourceMap: true,
         outputFormat: 'cjs',
         outputExports: 'default',

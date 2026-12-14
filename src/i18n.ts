@@ -9,6 +9,7 @@ import {
     DATE_PARSER_FORMAT_REGEX,
     DATE_PARSER_MAP,
 } from './date_formats.ts';
+import type { DateFlagFormatter, FlagMap } from './date_formats.ts';
 import { applySpecifiers } from './printf_specs.ts';
 
 const hasOwnProperty = Object.prototype.hasOwnProperty;
@@ -120,8 +121,9 @@ export type I18nApi = {
     extendLanguages(data: Record<string, Record<string, any>>): I18nApi;
     physicalSize(bytes: number): LocalizedPhysicalFileSize;
     formatDate(date: any, format: string, culture?: any): string;
+    createDateFormatter(format: string, culture?: any): DateFormatter;
     parseDate(date: string, format?: string, culture?: any, strict?: boolean): Date;
-    createDateParser(format: string, culture: any, strict?: boolean): (date: string, culture: any) => Date;
+    createDateParser(format: string, culture?: any, strict?: boolean): DateParser;
     detectShortDateFormat(fallback: string): string;
     displayNumber(value: number | null | undefined, thousands?: boolean): string;
     formatRawNumberStringForDisplay(value: string, thousands?: boolean): string;
@@ -130,6 +132,258 @@ export type I18nApi = {
     setDefaultGender(gender: string): void;
     getDefaultOptions(): string;
 };
+
+/**
+ * A compiled date formatter, as returned by `i18n.createDateFormatter(...)`.
+ * Accepts a `Date`, a timestamp or a date string, like `i18n.formatDate(...)`.
+ */
+export type DateFormatter = (date: Date | number | string | null | undefined) => string;
+
+/**
+ * A compiled date parser, as returned by `i18n.createDateParser(...)`.
+ * `culture` defaults to the calendar the parser was created with.
+ */
+export type DateParser = (date: string, culture?: any) => Date;
+
+// Pre-split key path: `t('calendar')` would split the key string on every call
+const CALENDAR_KEY: readonly string[] = ['calendar'];
+
+// Used when no calendar is available at all. Frozen: caches are kept outside calendars, never written into them.
+const EMPTY_CALENDAR: Record<string, any> = Object.freeze({});
+
+// Entries per cache generation. Formats can come from user input (custom patterns), so caches are bounded.
+const MAX_CACHED_FORMATS = 1000;
+
+/**
+ * A bounded cache of recently used values, in two generations.
+ * Hits come from `current`; a hit in `previous` is moved back to `current`.
+ * When `current` is full it becomes `previous`, and the older entries are dropped.
+ * Recently used entries survive, the size stays under 2 x MAX_CACHED_FORMATS,
+ * and there is no per-entry bookkeeping (evicting one by one from a Map is slow in V8).
+ */
+type FormatCache<V> = {
+    current: Map<string, V>;
+    previous: Map<string, V>;
+};
+
+const createFormatCache = <V>(): FormatCache<V> => ({ current: new Map(), previous: new Map() });
+
+/**
+ * Gets a value from a cache, creating it with `create(key, arg)` on a miss.
+ * A hit costs a single `Map.get`, and no allocation.
+ */
+const getCached = <V, A>(cache: FormatCache<V>, key: string, create: (key: string, arg: A) => V, arg: A): V => {
+    let value = cache.current.get(key);
+    if (value !== undefined)
+        return value;
+
+    value = cache.previous.get(key);
+    if (value === undefined)
+        value = create(key, arg);
+
+    if (cache.current.size >= MAX_CACHED_FORMATS) {
+        cache.previous = cache.current;
+        cache.current = new Map();
+    }
+
+    cache.current.set(key, value);
+    return value;
+};
+
+/**
+ * Gets the cache that belongs to `owner` (a calendar) in `caches`, creating it if needed.
+ * Returns null when `owner` is a primitive, which cannot be a WeakMap key: callers then skip caching.
+ */
+const getCacheFor = <V>(caches: WeakMap<object, FormatCache<V>>, owner: any): FormatCache<V> | null => {
+    if (owner === null || (typeof owner !== 'object' && typeof owner !== 'function'))
+        return null;
+
+    let cache = caches.get(owner);
+    if (!cache) {
+        cache = createFormatCache<V>();
+        caches.set(owner, cache);
+    }
+
+    return cache;
+};
+
+/**
+ * Finds a language by code, falling back from full to shorter codes (`en-US` or `en_US` to `en`),
+ * and from Google's old `iw` to `he`.
+ * Unlike `getLanguage(code, true)`, never falls back to an unrelated language.
+ */
+const findLanguage = (lang: string): Loc | undefined => {
+    if (lang === 'iw')
+        lang = 'he'; // Google's old spec, if the setting came from an old Android device
+
+    while (typeof lang === 'string') {
+        const found = locs[lang];
+        if (found)
+            return found;
+
+        let idx = lang.lastIndexOf('-');
+        if (idx < 0)
+            idx = lang.lastIndexOf('_');
+
+        if (idx <= 0)
+            break;
+
+        lang = lang.substr(0, idx);
+    }
+
+    return undefined;
+};
+
+/**
+ * Resolves a culture argument to a calendar:
+ * - a language code gives that language's `calendar`, or the active language's when the code is unknown or has none;
+ * - nothing gives the active language's `calendar`;
+ * - anything else is used as the calendar itself.
+ */
+const resolveCalendar = (culture: any): any => {
+    if (culture && typeof culture === 'string') {
+        const loc = findLanguage(culture);
+        culture = loc ? loc.data['calendar'] : null;
+    }
+
+    return culture || i18n.t(CALENDAR_KEY) || EMPTY_CALENDAR;
+};
+
+/**
+ * Coerces a `formatDate` input to a valid `Date`.
+ * `null`/`undefined` mean "now", strings go through `parseDate`, numbers are timestamps.
+ * @throws SyntaxError when the result is not a valid date
+ */
+const toFormattableDate = (date: any, calendar: any): Date => {
+    if (!(date instanceof Date)) {
+        if (date == null)
+            return new Date();
+
+        if (typeof date === 'string')
+            date = i18n.parseDate(date, null, calendar);
+        else if (typeof date === 'number')
+            date = new Date(date);
+
+        if (!(date instanceof Date))
+            throw new SyntaxError('invalid date');
+    }
+
+    // `getTime()` reads the value the token writers format. `isNaN(date)` would convert the Date
+    // through Symbol.toPrimitive/valueOf, which cost about a quarter of a typical format call.
+    if (isNaN(date.getTime()))
+        throw new SyntaxError('invalid date');
+
+    return date;
+};
+
+/** A compiled date format: literals and token writers, and the getters (local or UTC) they use. */
+type DateProgram = {
+    segments: Array<string | DateFlagFormatter>;
+    fmap: FlagMap;
+};
+
+// The compiler's own copy of DATE_FORMAT_REGEX, so `lastIndex` is never shared with other users of that regex.
+// Reused across compilations: compiling runs no user code, so it never re-enters.
+const COMPILE_FORMAT_REGEX = new RegExp(DATE_FORMAT_REGEX.source, 'g');
+
+/** Appends literal text to compiled segments, merging it into a preceding literal. */
+const pushLiteral = (segments: Array<string | DateFlagFormatter>, text: string) => {
+    if (!text)
+        return;
+
+    const last = segments.length - 1;
+    if (last >= 0 && typeof segments[last] === 'string')
+        segments[last] = (segments[last] as string) + text;
+    else
+        segments.push(text);
+};
+
+/**
+ * Compiles a date format: the pattern is scanned once, adjacent literals are merged.
+ * The result depends only on the format (the calendar is read when formatting), so it serves every calendar.
+ */
+const compileDateProgram = (format: string): DateProgram => {
+    if (!format)
+        format = 'yyyy-MM-dd'; // ISO
+
+    let utc = false;
+
+    // Allow setting UTC mode via the special `UTC:` prefix
+    if (format.slice(0, 4) === 'UTC:') {
+        utc = true;
+        format = format.slice(4);
+    }
+
+    // Allow setting UTC mode via a trailing `Z` specifier
+    if (format.charAt(format.length - 1) === 'Z')
+        utc = true;
+
+    // Segments: a string is a literal, a function is a token writer
+    const segments: Array<string | DateFlagFormatter> = [];
+
+    // The regex never matches an empty string, so the loop always advances
+    const regex = COMPILE_FORMAT_REGEX;
+    regex.lastIndex = 0;
+
+    let lastIndex = 0;
+    let match: RegExpExecArray | null;
+
+    while ((match = regex.exec(format)) !== null) {
+        pushLiteral(segments, format.slice(lastIndex, match.index));
+
+        const token = match[0];
+
+        // A known token is formatted; anything else is quoted or bracketed text, emitted without its delimiters
+        if (hasOwnProperty.call(DATE_FLAG_MAP, token))
+            segments.push(DATE_FLAG_MAP[token]);
+        else
+            pushLiteral(segments, token.slice(1, token.length - 1));
+
+        lastIndex = regex.lastIndex;
+    }
+
+    pushLiteral(segments, format.slice(lastIndex));
+
+    return {
+        segments: segments,
+        fmap: utc ? DATE_FLAG_SUBMAP_UTC : DATE_FLAG_SUBMAP_LOCAL,
+    };
+};
+
+/** Runs a compiled format. Output is identical to the former regex-replace `formatDate`. */
+const runDateProgram = (program: DateProgram, date: Date, calendar: any): string => {
+    const segments = program.segments;
+    const fmap = program.fmap;
+
+    let out = '';
+    for (let i = 0, count = segments.length; i < count; i++) {
+        const segment = segments[i];
+        out += typeof segment === 'string' ? segment : segment(date, fmap, calendar);
+    }
+
+    return out;
+};
+
+// Compiled formats, shared by all calendars
+const datePrograms = createFormatCache<DateProgram>();
+
+const getDateProgram = (format: string): DateProgram =>
+    getCached(datePrograms, format || '', compileDateProgram, undefined);
+
+const buildDateFormatter = (format: string, calendar: any): DateFormatter => {
+    const program = getDateProgram(format);
+    return date => runDateProgram(program, toFormattableDate(date, calendar), calendar);
+};
+
+// `createDateFormatter` results per calendar, so the same format and calendar give the same function
+const dateFormatters = new WeakMap<object, FormatCache<DateFormatter>>();
+
+// `parseDate` parsers per calendar, kept outside the calendar objects (one map per strictness)
+const looseDateParsers = new WeakMap<object, FormatCache<DateParser>>();
+const strictDateParsers = new WeakMap<object, FormatCache<DateParser>>();
+
+const buildLooseDateParser = (format: string, calendar: any): DateParser => i18n.createDateParser(format, calendar, false);
+const buildStrictDateParser = (format: string, calendar: any): DateParser => i18n.createDateParser(format, calendar, true);
 
 const i18n: I18nApi = {
 
@@ -186,34 +440,11 @@ const i18n: I18nApi = {
      * @returns language object
      */
     getLanguage(lang: string, tryFallbacks?: boolean): Loc | undefined {
-        if (tryFallbacks) {
-            if (lang === 'iw') lang = 'he'; // Fallback from Google's old spec, if the setting came from an old Android device
-            if (!lang) {
-                lang = this.getAvailableLanguages()[0];
-            }
-            let found: Loc | null = null;
-            while (typeof lang === 'string') {
-                if ((found = locs[lang])) break;
-
-                let idx = lang.lastIndexOf('-');
-
-                if (idx < 0)
-                    idx = lang.lastIndexOf('_');
-
-                if (idx > 0)
-                    lang = lang.substr(0, idx);
-                else break;
-            }
-
-            if (!found) {
-                lang = this.getAvailableLanguages()[0];
-                found = locs[lang];
-            }
-
-            return found;
-        } else {
+        if (!tryFallbacks)
             return locs[lang];
-        }
+
+        // Last resort: the first available language
+        return findLanguage(lang) || locs[this.getAvailableLanguages()[0]];
     },
 
     /**
@@ -546,65 +777,41 @@ const i18n: I18nApi = {
     /**
      * Format a date to a localized string, assuming that the "calendar" key is available.
      * Supports all formatting codes known to humanity.
+     * Each format is compiled once and cached (shared by all calendars).
      * @public
-     * @param date The date to format
-     * @param format The format
-     * @param culture Can accept a culture code, a culture object,
-     *                                       or a simple "calendar" object which contains the keys "months", "months_short", "days" and "days_short"
+     * @param date The date to format: a `Date`, a timestamp, a date string, or nothing for now
+     * @param format The format. Defaults to ISO (`yyyy-MM-dd`) when empty.
+     * @param culture Can accept a language code,
+     *                or a "calendar" object which contains the keys "months", "months_short", "weekdays" and "weekdays_short".
+     *                Defaults to the active language's calendar.
      * @returns A localized date
      */
     formatDate(date: any, format: string, culture?: any): string {
+        const calendar = resolveCalendar(culture);
+        return runDateProgram(getDateProgram(format), toFormattableDate(date, calendar), calendar);
+    },
 
-        if (culture && typeof culture === 'string') {
-            culture = i18n.getLanguage(culture, true);
+    /**
+     * Compiles a date format into a reusable formatter function.
+     * Same tokens, literals, `UTC:` prefix and trailing-`Z` rules as `formatDate`, and the same output.
+     * The calendar is resolved now (at creation), not at each call:
+     * after switching the active language, create a new formatter.
+     * Compiling the same format for the same calendar object returns the same function.
+     * @public
+     * @param format The format. Defaults to ISO (`yyyy-MM-dd`) when empty.
+     * @param culture Can accept a language code,
+     *                or a "calendar" object which contains the keys "months", "months_short", "weekdays" and "weekdays_short".
+     *                Defaults to the active language's calendar.
+     * @returns A function formatting a `Date`, a timestamp (number) or a date string
+     */
+    createDateFormatter(format: string, culture?: any): DateFormatter {
+        const calendar = resolveCalendar(culture);
+        const cache = getCacheFor(dateFormatters, calendar);
 
-            if (culture) {
-                culture = culture['calendar'];
-            }
-        }
+        if (!cache)
+            return buildDateFormatter(format, calendar);
 
-        culture = culture || i18n.t('calendar') || {};
-
-        // Passing date through Date applies Date.parse, if necessary
-        if (date == null) {
-            date = new Date();
-        } else if (typeof date === 'string') {
-            date = i18n.parseDate(date, null, culture);
-        } else if (date instanceof Date) {
-            // date = new Date(date);
-        } else if (typeof date === 'number') {
-            date = new Date(date);
-        } else {
-            date = NaN;
-        }
-
-        if (isNaN(date)) throw new SyntaxError("invalid date");
-
-        let utc = false;
-
-        if (!format) {
-            format = 'yyyy-MM-dd'; // ISO
-        }
-
-        // Allow setting the utc argument via the a special UTC: specifier
-        if (format.substr(0, 4) === 'UTC:') {
-            utc = true;
-            format = format.slice(4);
-        }
-
-        // Allow setting the utc argument via the Z specifier
-        if (format.charAt(format.length - 1) === 'Z') {
-            utc = true;
-        }
-
-        const f = utc ? DATE_FLAG_SUBMAP_UTC : DATE_FLAG_SUBMAP_LOCAL;
-
-        return format.replace(
-            DATE_FORMAT_REGEX,
-                token => ((token in DATE_FLAG_MAP)
-                    ? (DATE_FLAG_MAP[token])(date, f, culture)
-                    : token.slice(1, token.length - 1)) as string,
-        );
+        return getCached(cache, format || '', buildDateFormatter, calendar);
     },
 
     /**
@@ -619,22 +826,16 @@ const i18n: I18nApi = {
      * @expose
      * @param date The date to parse
      * @param format The format. Defaults to UTC ISO. (yyyy-MM-DD'T'HH:mm:ssZ)
-     * @param culture Can accept a culture code, a culture object,
-     *                                       or a simple "calendar" object which contains the keys "months", "months_short", "days" and "days_short"
+     * @param culture Can accept a language code,
+     *                or a "calendar" object which contains the keys "months", "months_short", "days" and "days_short"
+     *                ("weekdays" and "weekdays_short" are accepted too).
+     *                Defaults to the active language's calendar.
      * @param strict Should the parser be strict? false by default, forgiving missing digits etc.
      * @returns The parsed date
      */
     parseDate(date: string, format?: string, culture?: any, strict?: boolean): Date {
 
-        if (culture && typeof culture === 'string') {
-            culture = i18n.getLanguage(culture, true);
-
-            if (culture) {
-                culture = culture['calendar'];
-            }
-        }
-
-        culture = culture || i18n.t('calendar') || {};
+        culture = resolveCalendar(culture);
 
         if (!format) {
             if ('parse' in Date) {
@@ -649,16 +850,12 @@ const i18n: I18nApi = {
             }
         }
 
-        let compiled: Record<string, (date: string, culture: any) => Date> = culture[strict ? '_compiledParsersE' : '_compiledParsers'];
-        if (!compiled) {
-            culture[strict ? '_compiledParsersE' : '_compiledParsers'] = compiled = {};
-        }
+        // Parsers are cached per calendar, outside the calendar object itself
+        const cache = getCacheFor(strict ? strictDateParsers : looseDateParsers, culture);
+        const build = strict ? buildStrictDateParser : buildLooseDateParser;
+        const parser = cache ? getCached(cache, format, build, culture) : build(format, culture);
 
-        if (!compiled[format]) {
-            compiled[format] = i18n.createDateParser(format, culture, strict);
-        }
-
-        return compiled[format](date, culture);
+        return parser(date, culture);
     },
 
     /**
@@ -670,11 +867,17 @@ const i18n: I18nApi = {
      * @public
      * @expose
      * @param format The format
-     * @param culture An object which contains the keys "months", "months_short", "days" and "days_short"
+     * @param culture Can accept a language code,
+     *                or a "calendar" object which contains the keys "months", "months_short", "days" and "days_short"
+     *                ("weekdays" and "weekdays_short" are accepted too).
+     *                Defaults to the active language's calendar, resolved now (at creation).
      * @param strict Should the parser be strict? false by default, forgiving missing digits etc.
-     * @returns The parser function
+     * @returns The parser function. Its `culture` argument defaults to the calendar it was created with.
      */
-    createDateParser(format: string, culture: any, strict?: boolean): (date: string, culture: any) => Date {
+    createDateParser(format: string, culture?: any, strict?: boolean): DateParser {
+
+        culture = resolveCalendar(culture);
+        const creationCulture = culture;
 
         let regex: string | RegExp = '';
         const regexParts: string[] = [];
@@ -712,8 +915,8 @@ const i18n: I18nApi = {
                     let parserOption: any = DATE_PARSER_MAP[part](culture, shouldStrict);
                     let isRaw = false;
                     if (Array.isArray(parserOption)) {
+                        isRaw = !!parserOption[1]; // Read the flag before replacing the array with its pattern
                         parserOption = parserOption[0];
-                        isRaw = !!parserOption[1];
                     }
 
                     regex += isRaw ? parserOption : ('(' + parserOption + ')');
@@ -748,7 +951,8 @@ const i18n: I18nApi = {
         const baseYear = Math.floor((new Date()).getFullYear() / 100) * 100;
 
         // Return a parser function
-        return (date: string, culture: any): Date => {
+        return (date: string, culture?: any): Date => {
+            culture = culture == null ? creationCulture : resolveCalendar(culture);
             date = date + '';
             const parts = date.match(regex as RegExp);
             if (!parts) return null;
@@ -799,13 +1003,9 @@ const i18n: I18nApi = {
                         break;
 
                     case 'dddd':
-                        tmp = culture['days'].indexOf(part);
-                        if (tmp > -1) day = tmp;
-                        break;
-
                     case 'ddd':
-                        tmp = culture['days_short'].indexOf(part);
-                        if (tmp > -1) day = tmp;
+                        // The weekday name only has to match (the regex checks it): it is not the day of the month,
+                        // and it adds nothing the date does not already determine
                         break;
 
                     case 'dd':

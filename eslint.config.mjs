@@ -3,6 +3,7 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import js from "@eslint/js";
 import { FlatCompat } from "@eslint/eslintrc";
+import tseslint from "typescript-eslint";
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -92,6 +93,30 @@ export default [
             "no-constant-condition": "warn",
             "no-return-await": "warn",
             "no-async-promise-executor": "warn",
+        },
+    },
+
+    // TypeScript sources: the typescript-eslint parser and recommended rules, scoped to .ts files.
+    // Placed after the shared rules above (which also apply to .ts), so it can override them.
+    ...tseslint.configs.recommended.map(config => ({ ...config, files: ["**/*.ts"] })),
+    {
+        files: ["**/*.ts"],
+
+        rules: {
+            // The public API is deliberately loosely typed (cultures, calendars, translation data)
+            "@typescript-eslint/no-explicit-any": "off",
+
+            // The TypeScript-aware version replaces the core rule, which reports type-only names
+            "no-unused-vars": "off",
+            "@typescript-eslint/no-unused-vars": ["warn", {
+                vars: "all",
+                args: "after-used",
+                varsIgnorePattern: "[iIgnored]|^_",
+                ignoreRestSiblings: false,
+                argsIgnorePattern: "^_",
+                caughtErrors: "all",
+                caughtErrorsIgnorePattern: "^ignore",
+            }],
         },
     },
     {

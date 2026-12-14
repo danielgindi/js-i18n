@@ -19,7 +19,10 @@ function extendDotted(
     }
 }
 
-const ESCAPE_REGEX = /([/()[\]?{}|*+-\\:])/g;
+// Regex syntax characters (plus `/`, `:` and `-`, harmless to escape).
+// `-` must stay last: the former `*+-\\` was a range from `+` to `\`, which escaped digits and capitals
+// (`\S`unday matched "Funday", `\W`ednesday never matched, `\1` became a back-reference).
+const ESCAPE_REGEX = /([.*+?^${}()|[\]\\/:-])/g;
 
 function regexEscape(string: string): string {
     return string.replace(ESCAPE_REGEX, '\\$1');
