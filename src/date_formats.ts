@@ -203,7 +203,7 @@ const DATE_FLAG_MAP: Record<string, DateFlagFormatter> = {
     'UTC': (o, fmap) => fmap.utcd(o),
 
     'o': (o, fmap) => {
-        let oo = fmap.o(o);
+        const oo = fmap.o(o);
         return (oo > 0 ? "-" : "+") + padLeft(Math.floor(Math.abs(oo) / 60) * 100 + Math.abs(oo) % 60, 4, '0');
     },
 
