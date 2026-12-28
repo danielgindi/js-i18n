@@ -5,6 +5,8 @@ import i18n from '../src/i18n.ts';
 
 const timezoneRunner = fileURLToPath(new URL('./helpers/parse_date_timezone.mjs', import.meta.url));
 
+const offsetRunner = fileURLToPath(new URL('./helpers/format_date_offset.mjs', import.meta.url));
+
 const timezoneCases = [
     {
         zone: 'America/New_York',
@@ -102,6 +104,38 @@ describe('dates', () => {
                         expect(actualDates[index], `${zone}: ${input}`).to.equal(expected);
                     });
                 }
+            });
+        }
+    });
+
+    describe('formatDate offset tokens across timezones', () => {
+        const instants = ['2024-01-15T17:30:00.000Z', '2024-07-15T17:30:00.000Z'];
+
+        for (const [zone, expected] of [
+            ['UTC', ['17:30 +0000 +00:00.', '17:30 +0000 +00:00.']],
+            ['America/New_York', ['12:30 -0500 -05:00.', '13:30 -0400 -04:00.']],
+            ['Europe/Berlin', ['18:30 +0100 +01:00.', '19:30 +0200 +02:00.']],
+            ['America/St_Johns', ['14:00 -0330 -03:30.', '15:00 -0230 -02:30.']],
+            ['Asia/Kathmandu', ['23:15 +0545 +05:45.', '23:15 +0545 +05:45.']],
+        ]) {
+            it(zone, () => {
+                const child = spawnSync(process.execPath, [offsetRunner], {
+                    cwd: fileURLToPath(new URL('..', import.meta.url)),
+                    env: { ...process.env, TZ: zone },
+                    input: JSON.stringify(instants),
+                    encoding: 'utf8',
+                });
+
+                expect(child.error, child.stderr).to.equal(undefined);
+                expect(child.status, child.stderr).to.equal(0);
+
+                const { local, utc, parsedO, parsedZ } = JSON.parse(child.stdout);
+                expect(local).to.deep.equal(expected);
+                expect(utc).to.deep.equal(['17:30 +0000 Z.', '17:30 +0000 Z.']);
+
+                // The written offset must lead back to the same instant
+                expect(parsedO).to.deep.equal(instants);
+                expect(parsedZ).to.deep.equal(instants);
             });
         }
     });
