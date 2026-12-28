@@ -43,14 +43,14 @@ const DATE_FLAG_SUBMAP_LOCAL: FlagMap = {
     'm': d => d.getMinutes(),
     's': d => d.getSeconds(),
     'L': d => d.getMilliseconds(),
-    'o': () => 0,
+    'o': d => d.getTimezoneOffset(),
     'utcd': d => ((d + '').match(DATE_TIMEZONE_REGEX) || ['']).pop().replace(DATE_TIMEZONE_CLIP_REGEX, ''),
     'utc': d => {
         let z = d.getTimezoneOffset();
         const s = (z > 0 ? '-' : '+');
         z = z < 0 ? -z : z;
         const zm = z % 60;
-        return s + padLeft((z - zm) / 60, 2, '0') + ':' + (zm ? padLeft(zm, 2, '0') : '');
+        return s + padLeft((z - zm) / 60, 2, '0') + ':' + padLeft(zm, 2, '0');
     },
     'q': d => {
         const m = d.getMonth();
@@ -70,7 +70,7 @@ const DATE_FLAG_SUBMAP_UTC: FlagMap = {
     'm': d => d.getUTCMinutes(),
     's': d => d.getUTCSeconds(),
     'L': d => d.getUTCMilliseconds(),
-    'o': d => d.getTimezoneOffset(),
+    'o': () => 0,
     'utcd': () => "UTC",
     'utc': () => "Z",
     'q': d => {
