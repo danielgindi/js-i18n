@@ -6,9 +6,12 @@
 - Localized strings with placeholders or references are compiled once and cached by their text, instead of being scanned with a regex on every call. Repeated strings are about 5x to 6x faster, or about 2.5x when a `printf` filter or HTML escaping does real work. Output is unchanged.
 - `t('dotted.key')` caches the split key. Repeated lookups are about 1.2x to 5x faster. Looking up a key for the first time costs about 0.3 microseconds more.
 - The `html` and `htmll` filters escape in a single pass.
+- Texts that contain something like `result(s)`, which looks like a `t(...)` call, are about 16x faster.
+- `parseNumber` is about 3x to 7x faster with single-character separators, `printf` filters with a repeated specifier about 1.6x, and `parseDate` with a repeated format about 1.3x.
 
 ### Fixed
 - A string with an unclosed `{` froze the page, in engines with regex lookbehind (all current ones): the time doubled with every character after it (over half a second for 26 characters, hours for 40). It now takes microseconds, and the output is the same.
+- Creating a date parser with `tt`/`TT` took time and memory that doubled with every letter of the calendar's AM/PM names (0.4 ms for `vormittags`, over 3 seconds for 18 letters). It is now linear.
 
 ## 1.4.0 - 2026-12-14
 

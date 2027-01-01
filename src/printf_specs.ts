@@ -1,4 +1,5 @@
 import { padLeft } from './utils.ts';
+import { createBoundedCache, getCached } from './bounded_cache.ts';
 
 const DEFAULT_DECIMAL_SEPARATOR = (1.1).toLocaleString().substr(1, 1);
 
@@ -7,6 +8,32 @@ const DEFAULT_THOUSANDS_SEPARATOR = (1000).toLocaleString().length === 5
     : (DEFAULT_DECIMAL_SEPARATOR === ',' ? '.' : ',');
 
 //const DEFAULT_DECIMAL_SEPARATOR_REGEX = new RegExp('\\' + DEFAULT_DECIMAL_SEPARATOR, 'g');
+
+type NumericSpecifiers = {
+    forceSign: boolean;
+    spaceSign: boolean;
+    radiiOrDecimalSign: boolean;
+    padZero: boolean;
+    padCount: number;
+    hasThousands: boolean;
+    precision: number | undefined;
+};
+
+/** Parses the part of a numeric specifier before its type. i.e. '2.5' of '2.5f' */
+const parseNumericSpecifiers = (specifiers: string): NumericSpecifiers => {
+    const parsed = specifiers.match(/(\+)?( )?(#)?(0)?([0-9]+)?(,)?(.([0-9]+))?/) as RegExpMatchArray;
+    return {
+        forceSign: parsed[1] === '+',
+        spaceSign: parsed[2] === ' ',
+        radiiOrDecimalSign: parsed[3] === '#',
+        padZero: parsed[4] === '0',
+        padCount: parsed[5] ? parseInt(parsed[5], 10) : 0,
+        hasThousands: !!parsed[6],
+        precision: parsed[8] ? parseInt(parsed[8], 10) : undefined,
+    };
+};
+
+const numericSpecifiers = createBoundedCache<NumericSpecifiers>();
 
 /**
  * This will process value with printf specifier format
@@ -55,17 +82,14 @@ function applySpecifiers(value: any, specifiers?: string, decimalSign?: string, 
             value = value >>> 0;
         }
 
-        const parsedSpecifiers = specifiers.match(/(\+)?( )?(#)?(0)?([0-9]+)?(,)?(.([0-9]+))?/) as RegExpMatchArray;
-        forceSign = parsedSpecifiers[1] === '+';
-        spaceSign = parsedSpecifiers[2] === ' ';
-        radiiOrDecimalSign = parsedSpecifiers[3] === '#';
-        padZero = parsedSpecifiers[4] === '0';
-        padCount = parsedSpecifiers[5] ? parseInt(parsedSpecifiers[5], 10) : 0;
-        hasThousands = parsedSpecifiers[6];
-
-        if (parsedSpecifiers[8]) {
-            precision = parseInt(parsedSpecifiers[8], 10);
-        }
+        const parsed = getCached(numericSpecifiers, specifiers, parseNumericSpecifiers, undefined);
+        forceSign = parsed.forceSign;
+        spaceSign = parsed.spaceSign;
+        radiiOrDecimalSign = parsed.radiiOrDecimalSign;
+        padZero = parsed.padZero;
+        padCount = parsed.padCount;
+        hasThousands = parsed.hasThousands;
+        precision = parsed.precision;
 
         decimalSign = decimalSign || DEFAULT_DECIMAL_SEPARATOR;
         thousandsSign = thousandsSign || DEFAULT_THOUSANDS_SEPARATOR;
@@ -121,7 +145,9 @@ function applySpecifiers(value: any, specifiers?: string, decimalSign?: string, 
         if (radiiOrDecimalSign && value.indexOf('.') === -1) {
             value += '.';
         }
-        value = value.replace(/\./g, decimalSign);
+        if (decimalSign !== '.') {
+            value = value.replace(/\./g, decimalSign);
+        }
     }
 
     if (isUpperCase) {

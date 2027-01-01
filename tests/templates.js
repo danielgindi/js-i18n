@@ -72,6 +72,14 @@ describe('templates', () => {
         expect(t('text', { call: 't("a")' })).to.equal('x A');
     });
 
+    it('leaves text that only looks like a `t(...)` call', () => {
+        i18n.add('en', { s: 'S', found: '{{n}} result(s) found, t(s) t("s")' });
+
+        // Twice: the second time comes from the cache
+        expect(t('found', { n: 5 })).to.equal('5 result(s) found, t(s) S');
+        expect(t('found', { n: 6 })).to.equal('6 result(s) found, t(s) S');
+    });
+
     it('escapes every special character in the html filters', () => {
         i18n.add('en', { text: '{{v|html}}', multiline: '{{v|htmll}}' });
 

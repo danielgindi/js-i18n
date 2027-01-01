@@ -1,4 +1,4 @@
-import { generateAllCasePermutations } from './string_case_permutations.ts';
+import { anyCaseRegex } from './string_case_permutations.ts';
 import { padLeft, arrayToRegex } from './utils.ts';
 
 const DATE_FORMAT_REGEX = /d{1,4}|M{1,4}|yy(?:yy)?|([HhmsTt])\1?|[LloSZq]|f{1,7}|F{1,7}|UTC|('[^'\\]*(?:\\.[^'\\]*)*')|("[^"\\]*(?:\\.[^"\\]*)*")|(\[[^\]\\]*(?:\\.[^\]\\]*)*])/g;
@@ -82,10 +82,13 @@ const DATE_FLAG_SUBMAP_UTC: FlagMap = {
     },
 };
 
+/** Same as `padLeft(value, 2, '0')`, for non-negative integers */
+const pad2 = (value: number): string => value < 10 ? '0' + value : '' + value;
+
 const DATE_FLAG_MAP: Record<string, DateFlagFormatter> = {
     'd': (o, fmap) => fmap.d(o),
 
-    'dd': (o, fmap) => padLeft(fmap.d(o), 2, '0'),
+    'dd': (o, fmap) => pad2(fmap.d(o)),
 
     'ddd': (o, fmap, culture) => formatWeekdays(culture, true)[fmap.D(o)],
 
@@ -93,7 +96,7 @@ const DATE_FLAG_MAP: Record<string, DateFlagFormatter> = {
 
     'M': (o, fmap) => fmap.M(o) + 1,
 
-    'MM': (o, fmap) => padLeft(fmap.M(o) + 1, 2, '0'),
+    'MM': (o, fmap) => pad2(fmap.M(o) + 1),
 
     'MMM': (o, fmap, culture) => culture['months_short'][fmap.M(o)],
 
@@ -105,19 +108,19 @@ const DATE_FLAG_MAP: Record<string, DateFlagFormatter> = {
 
     'h': (o, fmap) => fmap.H(o) % 12 || 12,
 
-    'hh': (o, fmap) => padLeft(fmap.H(o) % 12 || 12, 2, '0'),
+    'hh': (o, fmap) => pad2(fmap.H(o) % 12 || 12),
 
     'H': (o, fmap) => fmap.H(o),
 
-    'HH': (o, fmap) => padLeft(fmap.H(o), 2, '0'),
+    'HH': (o, fmap) => pad2(fmap.H(o)),
 
     'm': (o, fmap) => fmap.m(o),
 
-    'mm': (o, fmap) => padLeft(fmap.m(o), 2, '0'),
+    'mm': (o, fmap) => pad2(fmap.m(o)),
 
     's': (o, fmap) => fmap.s(o),
 
-    'ss': (o, fmap) => padLeft(fmap.s(o), 2, '0'),
+    'ss': (o, fmap) => pad2(fmap.s(o)),
 
     'l': (o, fmap) => padLeft(fmap.L(o), 3, '0'),
 
@@ -220,6 +223,19 @@ const DATE_FLAG_MAP: Record<string, DateFlagFormatter> = {
 
 const DATE_PARSER_FORMAT_REGEX = /('[^'\\]*(?:\\.[^'\\]*)*')|("[^"\\]*(?:\\.[^"\\]*)*")|(\[[^\]\\]*(?:\\.[^\]\\]*)*])|yy(?:yy)?|d{1,4}|M{1,4}|H{1,2}|h{1,2}|m{1,2}|s{1,2}|T{1,2}|t{1,2}|[LloSZ]|f{1,7}|\.?F{1,7}|UTC|.+?/g;
 
+/** Matches AM/PM names in any letter case. The uppercase names are added only when they are different words. */
+const meridiemRegex = (amLower: string, pmLower: string, amUpper: string, pmUpper: string): string => {
+    let regex = anyCaseRegex(amLower) + '|' + anyCaseRegex(pmLower);
+
+    if (amLower.toLowerCase() !== amUpper.toLowerCase())
+        regex += '|' + anyCaseRegex(amUpper);
+
+    if (pmLower.toLowerCase() !== pmUpper.toLowerCase())
+        regex += '|' + anyCaseRegex(pmUpper);
+
+    return regex;
+};
+
 const DATE_PARSER_MAP: Record<string, DateParserFactory> = {
     'yyyy': (c, s) => s ? '[0-9]{4}' : '[0-9]{2}|[0-9]{4}',
     'yy': () => '[0-9]{2}',
@@ -262,44 +278,12 @@ const DATE_PARSER_MAP: Record<string, DateParserFactory> = {
     '.FFFFF': () => ['(?:\\.([0-9]{0,5}))?', true],
     '.FFFFFF': () => ['(?:\\.([0-9]{0,6}))?', true],
     '.FFFFFFF': () => ['(?:\\.([0-9]{0,7}))?', true],
-    'tt': (c) => {
-        const am1 = c['am_lower'] || 'am';
-        const pm1 = c['pm_lower'] || 'pm';
-        const am2 = c['am_upper'] || 'AM';
-        const pm2 = c['pm_upper'] || 'PM';
-
-        let all = generateAllCasePermutations(am1)
-            .concat(generateAllCasePermutations(pm1));
-
-        if (am1.toLowerCase() !== am2.toLowerCase()) {
-            all = all.concat(generateAllCasePermutations(am2));
-        }
-
-        if (pm1.toLowerCase() !== pm2.toLowerCase()) {
-            all = all.concat(generateAllCasePermutations(pm2));
-        }
-
-        return arrayToRegex(all);
-    },
-    't': (c) => {
-        const am1 = c['am_short_lower'] || 'a';
-        const pm1 = c['pm_short_lower'] || 'p';
-        const am2 = c['am_short_upper'] || 'A';
-        const pm2 = c['pm_short_upper'] || 'P';
-
-        let all = generateAllCasePermutations(am1)
-            .concat(generateAllCasePermutations(pm1));
-
-        if (am1.toLowerCase() !== am2.toLowerCase()) {
-            all = all.concat(generateAllCasePermutations(am2));
-        }
-
-        if (pm1.toLowerCase() !== pm2.toLowerCase()) {
-            all = all.concat(generateAllCasePermutations(pm2));
-        }
-
-        return arrayToRegex(all);
-    },
+    'tt': (c) => meridiemRegex(
+        c['am_lower'] || 'am', c['pm_lower'] || 'pm',
+        c['am_upper'] || 'AM', c['pm_upper'] || 'PM'),
+    't': (c) => meridiemRegex(
+        c['am_short_lower'] || 'a', c['pm_short_lower'] || 'p',
+        c['am_short_upper'] || 'A', c['pm_short_upper'] || 'P'),
     'TT': (c, s) => DATE_PARSER_MAP['tt'](c, s),
     'T': (c, s) => DATE_PARSER_MAP['t'](c, s),
     'Z': () => 'Z|(?:GMT|UTC)?[+-][0-9]{2}(?:\\:?[0-9]{2})(?:\\([a-zA-Z ]+ (?:Standard|Daylight|Prevailing) Time\\))?',

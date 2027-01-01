@@ -105,4 +105,31 @@ describe('dates', () => {
             });
         }
     });
+
+    it('parses long AM/PM names in any letter case, without listing every combination', () => {
+        const calendar = {
+            am_lower: 'in the early morning hours',
+            pm_lower: 'in the late evening hours',
+            am_upper: 'IN THE EARLY MORNING HOURS',
+            pm_upper: 'IN THE LATE EVENING HOURS',
+        };
+        const start = Date.now();
+
+        expect(i18n.parseDate('9 In The Late Evening Hours', 'h TT', calendar).getHours()).to.equal(21);
+        expect(i18n.parseDate('9 in the EARLY morning hours', 'h TT', calendar).getHours()).to.equal(9);
+        expect(i18n.parseDate('9 in the afternoon', 'h TT', calendar)).to.equal(null);
+        expect(Date.now() - start).to.be.below(1000);
+    });
+
+    it('matches literals around and inside optional parts', () => {
+        const parse = (text, format, strict) => {
+            const date = i18n.parseDate(text, format, {}, strict);
+            return date && [date.getFullYear(), date.getMonth() + 1, date.getDate(), date.getHours()].join(' ');
+        };
+
+        expect(parse('2024-03-05T09', "yyyy-MM-dd['T'HH]", true)).to.equal('2024 3 5 9');
+        expect(parse('2024-03-05', "yyyy-MM-dd['T'HH]", true)).to.equal('2024 3 5 0');
+        expect(parse('5.3/2024', 'd/M/yyyy', false)).to.equal('2024 3 5 0');
+        expect(parse('5.3/2024', 'd/M/yyyy', true)).to.equal(null);
+    });
 });

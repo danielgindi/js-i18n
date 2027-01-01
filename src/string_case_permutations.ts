@@ -1,47 +1,25 @@
-function recurse(results: string[], lower: string[], upper: string[], hasCase: boolean[], pre: string): void {
-
-    const len = lower.length;
-    let currenLen = pre.length;
-
-    while (currenLen < len && !hasCase[currenLen]) {
-        pre += lower[currenLen++];
-    }
-
-    if (currenLen === len) {
-        results.push(pre);
-        return;
-    }
-
-    recurse(results, lower, upper, hasCase, pre + lower[currenLen]);
-    recurse(results, lower, upper, hasCase, pre + upper[currenLen]);
-}
+import { regexEscape } from './utils.ts';
 
 /**
- * Generate an array of all lowercase-uppercase combinations of a given string
+ * Generate a regex pattern that matches a text in any combination of lowercase and uppercase letters.
+ * Its length is linear in the text: listing the combinations would double it with every letter.
  * @param text Source text
- * @returns All lowercase-uppercase combinations for each cased character
+ * @returns Regex pattern, without capturing groups
  */
-function generateAllCasePermutations(text: string): string[] {
-    text = text + '';
-    if (!text) return null;
+function anyCaseRegex(text: string): string {
+    let regex = '';
 
-    const results: string[] = [];
-    const lower = text.split('');
-    const upper: string[] = [];
-    const hasCase: boolean[] = [];
+    for (const ch of text.split('')) {
+        const lower = ch.toLowerCase();
+        const upper = lower.toUpperCase();
 
-    let i = 0;
-    const len = text.length;
-    for (; i < len; i++) {
-        lower[i] = lower[i].toLowerCase();
-        upper[i] = lower[i].toUpperCase();
-        hasCase[i] = upper[i] !== lower[i];
+        if (lower === upper)
+            regex += regexEscape(lower);
+        else
+            regex += '(?:' + lower + '|' + upper + ')'; // Not a [class]: one letter can become two (ss for \u00df)
     }
 
-    recurse(results, lower, upper, hasCase, '');
-
-    return results;
+    return regex;
 }
 
-export { generateAllCasePermutations };
-
+export { anyCaseRegex };

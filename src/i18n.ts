@@ -11,6 +11,8 @@ import {
 } from './date_formats.ts';
 import type { DateFlagFormatter, FlagMap } from './date_formats.ts';
 import { applySpecifiers } from './printf_specs.ts';
+import { createBoundedCache, getCached } from './bounded_cache.ts';
+import type { BoundedCache } from './bounded_cache.ts';
 
 const hasOwnProperty = Object.prototype.hasOwnProperty;
 
@@ -48,16 +50,41 @@ const defaultPlural = function (count: number): string {
     return 'plural';
 };
 
-const HTML_ESCAPES: Record<string, string> = {
-    '&': '&amp;',
-    '<': '&lt;',
-    '>': '&gt;',
-    "'": '&#39;',
-    '"': '&quot;',
-    '\n': '<br />', // Only matched by the multiline filter
-};
+/**
+ * Escapes HTML special characters in one pass. Text without any is returned as is.
+ * @param breaks also convert line feeds to `<br />`
+ */
+const escapeHtml = (value: any, breaks: boolean): string => {
+    const text: string = value == null ? '' : (value + '');
+    const first = text.search(breaks ? /[&<>'"\n]/ : /[&<>'"]/);
+    if (first === -1)
+        return text;
 
-const escapeHtmlChar = (ch: string): string => HTML_ESCAPES[ch];
+    let out = '';
+    let copied = 0;
+
+    for (let i = first, len = text.length; i < len; i++) {
+        let escaped: string;
+
+        switch (text.charCodeAt(i)) {
+            case 38: escaped = '&amp;'; break;
+            case 60: escaped = '&lt;'; break;
+            case 62: escaped = '&gt;'; break;
+            case 39: escaped = '&#39;'; break;
+            case 34: escaped = '&quot;'; break;
+            case 10:
+                if (!breaks) continue;
+                escaped = '<br />';
+                break;
+            default: continue;
+        }
+
+        out += text.slice(copied, i) + escaped;
+        copied = i + 1;
+    }
+
+    return out + text.slice(copied);
+};
 
 /**
  * Encodes the value {value} using the specified {encoding}
@@ -67,10 +94,10 @@ const escapeHtmlChar = (ch: string): string => HTML_ESCAPES[ch];
  */
 const filterValue = function (value: any, encoding: string): any {
     if (encoding === 'html') {
-        value = (value == null ? '' : (value + '')).replace(/[&<>'"]/g, escapeHtmlChar);
+        value = escapeHtml(value, false);
     }
     else if (encoding === 'htmll') {
-        value = (value == null ? '' : (value + '')).replace(/[&<>'"\n]/g, escapeHtmlChar);
+        value = escapeHtml(value, true);
     }
     else if (encoding === 'json') {
         value = JSON.stringify(value);
@@ -165,52 +192,8 @@ const CALENDAR_KEY: readonly string[] = ['calendar'];
 // Used when no calendar is available at all. Frozen: caches are kept outside calendars, never written into them.
 const EMPTY_CALENDAR: Record<string, any> = Object.freeze({});
 
-// Entries per cache generation. Formats, keys and templates can be built from user input, so caches are bounded.
-const MAX_CACHED_ENTRIES = 1000;
-
 // Large apps have thousands of keys, and a split key is small
 const MAX_CACHED_KEYS = 5000;
-
-/**
- * A bounded cache of recently used values, in two generations.
- * Hits come from `current`; a hit in `previous` is moved back to `current`.
- * When `current` is full it becomes `previous`, and the older entries are dropped.
- * Recently used entries survive, the size stays under 2 x `limit`,
- * and there is no per-entry bookkeeping (evicting one by one from a Map is slow in V8).
- */
-type BoundedCache<V> = {
-    limit: number; // Entries per generation
-    current: Map<string, V>;
-    previous: Map<string, V>;
-};
-
-const createBoundedCache = <V>(limit: number = MAX_CACHED_ENTRIES): BoundedCache<V> => ({
-    limit: limit,
-    current: new Map(),
-    previous: new Map(),
-});
-
-/**
- * Gets a value from a cache, creating it with `create(key, arg)` on a miss.
- * A hit costs a single `Map.get`, and no allocation.
- */
-const getCached = <V, A>(cache: BoundedCache<V>, key: string, create: (key: string, arg: A) => V, arg: A): V => {
-    let value = cache.current.get(key);
-    if (value !== undefined)
-        return value;
-
-    value = cache.previous.get(key);
-    if (value === undefined)
-        value = create(key, arg);
-
-    if (cache.current.size >= cache.limit) {
-        cache.previous = cache.current;
-        cache.current = new Map();
-    }
-
-    cache.current.set(key, value);
-    return value;
-};
 
 // Split key paths, by their dotted string. The arrays are shared: never modify them or hand them out.
 const keyPaths = createBoundedCache<readonly string[]>(MAX_CACHED_KEYS);
@@ -556,6 +539,20 @@ const runTemplate = (template: Template, data: any): string => {
 
 // Compiled templates, by their text. Shared by all languages.
 const templates = createBoundedCache<Template>();
+
+/** The key of a `t(...)` call inside a text. `valid` is false when it is not JSON, so not really a call. */
+type CallKey = { valid: boolean; key: any };
+
+const parseCallKey = (text: string): CallKey => {
+    try {
+        return { valid: true, key: JSON.parse(text) };
+    } catch (ignored: unknown) {
+        return { valid: false, key: null };
+    }
+};
+
+// Also remembers the failures: plain text such as "5 result(s)" looks like a call, and a caught exception is slow
+const callKeys = createBoundedCache<CallKey>();
 
 const i18n: I18nApi = {
 
@@ -1109,11 +1106,10 @@ const i18n: I18nApi = {
 
                     part = part.replace(/\\\\/g, '\\'); // Unescape
                     if (!strict && (part === '/' || part === '.' || part === '-')) {
-                        regex += '([/\\.-])';
+                        regex += '[/\\.-]';
                     } else {
-                        regex += '(' + regexEscape(part) + ')';
+                        regex += regexEscape(part);
                     }
-                    regexParts.push('');
                 }
             }
         };
@@ -1264,6 +1260,11 @@ const i18n: I18nApi = {
                     case 'Z':
                     case 'UTC':
                     case 'o': {
+                        if (part === 'Z') {
+                            timezone = 0;
+                            break;
+                        }
+
                         const tz = part.match(/(Z)|(?:GMT|UTC)?([+-][0-9]{2}(?::?[0-9]{2}))(?:\([a-zA-Z ]+ (?:Standard|Daylight|Prevailing) Time\))?/);
                         if (tz[1] === 'Z') {
                             timezone = 0;
@@ -1428,6 +1429,24 @@ const i18n: I18nApi = {
         if (value === '' || value == null) return null;
 
         if (typeof value !== 'number') {
+            const decimalSep = active!.options.decimal,
+                thousandsSep = active!.options.thousands;
+
+            // The usual case: two different single-character separators
+            if (typeof value === 'string' &&
+                decimalSep.length === 1 && thousandsSep.length === 1 && decimalSep !== thousandsSep) {
+
+                const thousandsIndex = value.indexOf(thousandsSep);
+                if (thousandsIndex !== -1) {
+                    // When not allowed, the number ends at the first thousands separator
+                    value = thousands ?
+                        value.split(thousandsSep).join('') :
+                        value.slice(0, thousandsIndex);
+                }
+
+                return parseFloat(decimalSep === '.' ? value : value.split(decimalSep).join('.'));
+            }
+
             return parseFloat(
                 value.replace(active!.options.decimalOrThousandsRegex, function (g0: string, dec: string, tho: string) {
                     if (dec) return '.';
@@ -1510,12 +1529,11 @@ const i18n: I18nApi = {
             return value;
 
         // Groups: the key (JSON string or bare), and optional JSON options
-        value = value.replace(/t\(("[^"]+?"|'[^']+?'|[^,)]+?)(?:,\s*({.*?}))?\)/g, function (match: string, key: any, options: any) {
-            try {
-                key = JSON.parse(key);
-            } catch (ignored: unknown) {
+        value = value.replace(/t\(("[^"]+?"|'[^']+?'|[^,)]+?)(?:,\s*({.*?}))?\)/g, function (match: string, keyText: string, options: any) {
+            const callKey = getCached(callKeys, keyText, parseCallKey, undefined);
+            if (!callKey.valid)
                 return match;
-            }
+
             if (options) {
                 try {
                     options = JSON.parse(options);
@@ -1524,7 +1542,7 @@ const i18n: I18nApi = {
                 }
             }
 
-            return i18n.t(key, options);
+            return i18n.t(callKey.key, options);
 
         });
 
