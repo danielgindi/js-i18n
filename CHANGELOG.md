@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 1.4.1 - 2027-01-01
 
 ### Changed
 - Localized strings with placeholders or references are compiled once and cached by their text, instead of being scanned with a regex on every call. Repeated strings are about 5x to 6x faster, or about 2.5x when a `printf` filter or HTML escaping does real work. Output is unchanged.
@@ -12,6 +12,7 @@
 ### Fixed
 - A string with an unclosed `{` froze the page, in engines with regex lookbehind (all current ones): the time doubled with every character after it (over half a second for 26 characters, hours for 40). It now takes microseconds, and the output is the same.
 - Creating a date parser with `tt`/`TT` took time and memory that doubled with every letter of the calendar's AM/PM names (0.4 ms for `vormittags`, over 3 seconds for 18 letters). It is now linear.
+- Date parsers skipped the letter after one whose uppercase is two letters (such as `ß`) in AM/PM names.
 
 ## 1.4.0 - 2026-12-14
 
