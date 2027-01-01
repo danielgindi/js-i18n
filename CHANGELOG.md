@@ -1,5 +1,15 @@
 # Changelog
 
+## Unreleased
+
+### Changed
+- Localized strings with placeholders or references are compiled once and cached by their text, instead of being scanned with a regex on every call. Repeated strings are about 5x to 6x faster, or about 2.5x when a `printf` filter or HTML escaping does real work. Output is unchanged.
+- `t('dotted.key')` caches the split key. Repeated lookups are about 1.2x to 5x faster. Looking up a key for the first time costs about 0.3 microseconds more.
+- The `html` and `htmll` filters escape in a single pass.
+
+### Fixed
+- A string with an unclosed `{` froze the page, in engines with regex lookbehind (all current ones): the time doubled with every character after it (over half a second for 26 characters, hours for 40). It now takes microseconds, and the output is the same.
+
 ## 1.4.0 - 2026-12-14
 
 ### Added

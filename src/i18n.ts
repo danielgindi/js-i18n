@@ -48,6 +48,17 @@ const defaultPlural = function (count: number): string {
     return 'plural';
 };
 
+const HTML_ESCAPES: Record<string, string> = {
+    '&': '&amp;',
+    '<': '&lt;',
+    '>': '&gt;',
+    "'": '&#39;',
+    '"': '&quot;',
+    '\n': '<br />', // Only matched by the multiline filter
+};
+
+const escapeHtmlChar = (ch: string): string => HTML_ESCAPES[ch];
+
 /**
  * Encodes the value {value} using the specified {encoding}
  * @param value the value to encode
@@ -56,10 +67,10 @@ const defaultPlural = function (count: number): string {
  */
 const filterValue = function (value: any, encoding: string): any {
     if (encoding === 'html') {
-        value = (value == null ? '' : (value + '')).replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/'/g, "&#39;").replace(/"/g, "&quot;");
+        value = (value == null ? '' : (value + '')).replace(/[&<>'"]/g, escapeHtmlChar);
     }
     else if (encoding === 'htmll') {
-        value = (value == null ? '' : (value + '')).replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/'/g, "&#39;").replace(/"/g, "&quot;").replace(/\n/g, "<br />");
+        value = (value == null ? '' : (value + '')).replace(/[&<>'"\n]/g, escapeHtmlChar);
     }
     else if (encoding === 'json') {
         value = JSON.stringify(value);
@@ -85,9 +96,12 @@ const filterValue = function (value: any, encoding: string): any {
     return value;
 };
 
+// Groups: preceding backslashes, opening brackets, key, filters (`|a|b`), closing brackets.
+// The key must stay a plain `[^|{}]+`: it used to have a second alternative matching the same characters,
+// so an unclosed `{` took exponential time (over half a second for 26 characters of text, doubling with each one).
 const BASE_REGEX = (() => {
     if (supportsRegexLookbehind()) {
-        return new RegExp('(\\\\*)({{1,2})((?:[^|{}]|(?<!\\\\)(?:\\\\\\\\)*[^|{}])+)((?:\\|[^|{}]+)*?)((?<!\\\\)(?:\\\\\\\\)*}{1,2})', 'g');
+        return new RegExp('(\\\\*)({{1,2})([^|{}]+)((?:\\|[^|{}]+)*?)((?<!\\\\)(?:\\\\\\\\)*}{1,2})', 'g');
     } else {
         return /(\\*)({{1,2})([^|{}]+)((?:\|[^|{}]+)*?)(}{1,2})/g;
     }
@@ -151,28 +165,36 @@ const CALENDAR_KEY: readonly string[] = ['calendar'];
 // Used when no calendar is available at all. Frozen: caches are kept outside calendars, never written into them.
 const EMPTY_CALENDAR: Record<string, any> = Object.freeze({});
 
-// Entries per cache generation. Formats can come from user input (custom patterns), so caches are bounded.
-const MAX_CACHED_FORMATS = 1000;
+// Entries per cache generation. Formats, keys and templates can be built from user input, so caches are bounded.
+const MAX_CACHED_ENTRIES = 1000;
+
+// Large apps have thousands of keys, and a split key is small
+const MAX_CACHED_KEYS = 5000;
 
 /**
  * A bounded cache of recently used values, in two generations.
  * Hits come from `current`; a hit in `previous` is moved back to `current`.
  * When `current` is full it becomes `previous`, and the older entries are dropped.
- * Recently used entries survive, the size stays under 2 x MAX_CACHED_FORMATS,
+ * Recently used entries survive, the size stays under 2 x `limit`,
  * and there is no per-entry bookkeeping (evicting one by one from a Map is slow in V8).
  */
-type FormatCache<V> = {
+type BoundedCache<V> = {
+    limit: number; // Entries per generation
     current: Map<string, V>;
     previous: Map<string, V>;
 };
 
-const createFormatCache = <V>(): FormatCache<V> => ({ current: new Map(), previous: new Map() });
+const createBoundedCache = <V>(limit: number = MAX_CACHED_ENTRIES): BoundedCache<V> => ({
+    limit: limit,
+    current: new Map(),
+    previous: new Map(),
+});
 
 /**
  * Gets a value from a cache, creating it with `create(key, arg)` on a miss.
  * A hit costs a single `Map.get`, and no allocation.
  */
-const getCached = <V, A>(cache: FormatCache<V>, key: string, create: (key: string, arg: A) => V, arg: A): V => {
+const getCached = <V, A>(cache: BoundedCache<V>, key: string, create: (key: string, arg: A) => V, arg: A): V => {
     let value = cache.current.get(key);
     if (value !== undefined)
         return value;
@@ -181,7 +203,7 @@ const getCached = <V, A>(cache: FormatCache<V>, key: string, create: (key: strin
     if (value === undefined)
         value = create(key, arg);
 
-    if (cache.current.size >= MAX_CACHED_FORMATS) {
+    if (cache.current.size >= cache.limit) {
         cache.previous = cache.current;
         cache.current = new Map();
     }
@@ -190,17 +212,22 @@ const getCached = <V, A>(cache: FormatCache<V>, key: string, create: (key: strin
     return value;
 };
 
+// Split key paths, by their dotted string. The arrays are shared: never modify them or hand them out.
+const keyPaths = createBoundedCache<readonly string[]>(MAX_CACHED_KEYS);
+
+const splitKeyPath = (key: string): readonly string[] => key.split('.');
+
 /**
  * Gets the cache that belongs to `owner` (a calendar) in `caches`, creating it if needed.
  * Returns null when `owner` is a primitive, which cannot be a WeakMap key: callers then skip caching.
  */
-const getCacheFor = <V>(caches: WeakMap<object, FormatCache<V>>, owner: any): FormatCache<V> | null => {
+const getCacheFor = <V>(caches: WeakMap<object, BoundedCache<V>>, owner: any): BoundedCache<V> | null => {
     if (owner === null || (typeof owner !== 'object' && typeof owner !== 'function'))
         return null;
 
     let cache = caches.get(owner);
     if (!cache) {
-        cache = createFormatCache<V>();
+        cache = createBoundedCache<V>();
         caches.set(owner, cache);
     }
 
@@ -287,7 +314,7 @@ type DateProgram = {
 const COMPILE_FORMAT_REGEX = new RegExp(DATE_FORMAT_REGEX.source, 'g');
 
 /** Appends literal text to compiled segments, merging it into a preceding literal. */
-const pushLiteral = (segments: Array<string | DateFlagFormatter>, text: string) => {
+const pushLiteral = <T>(segments: Array<string | T>, text: string) => {
     if (!text)
         return;
 
@@ -365,7 +392,7 @@ const runDateProgram = (program: DateProgram, date: Date, calendar: any): string
 };
 
 // Compiled formats, shared by all calendars
-const datePrograms = createFormatCache<DateProgram>();
+const datePrograms = createBoundedCache<DateProgram>();
 
 const getDateProgram = (format: string): DateProgram =>
     getCached(datePrograms, format || '', compileDateProgram, undefined);
@@ -376,14 +403,159 @@ const buildDateFormatter = (format: string, calendar: any): DateFormatter => {
 };
 
 // `createDateFormatter` results per calendar, so the same format and calendar give the same function
-const dateFormatters = new WeakMap<object, FormatCache<DateFormatter>>();
+const dateFormatters = new WeakMap<object, BoundedCache<DateFormatter>>();
 
 // `parseDate` parsers per calendar, kept outside the calendar objects (one map per strictness)
-const looseDateParsers = new WeakMap<object, FormatCache<DateParser>>();
-const strictDateParsers = new WeakMap<object, FormatCache<DateParser>>();
+const looseDateParsers = new WeakMap<object, BoundedCache<DateParser>>();
+const strictDateParsers = new WeakMap<object, BoundedCache<DateParser>>();
 
 const buildLooseDateParser = (format: string, calendar: any): DateParser => i18n.createDateParser(format, calendar, false);
 const buildStrictDateParser = (format: string, calendar: any): DateParser => i18n.createDateParser(format, calendar, true);
+
+/** A `{key}` reference or a `{{data.path}}` placeholder, parsed from a localized string. */
+type Placeholder = {
+    key: string;
+    dataPath: readonly string[] | null; // Set for `{{...}}`: where to find the value in the passed data
+    genderKey: string | null; // Set for `{key|g:genderKey}`
+    filters: readonly string[];
+    prefix: string;
+    suffix: string;
+};
+
+type Template = Array<string | Placeholder>;
+
+/**
+ * Compiles the placeholders of a localized string (pass 1 of `processLocalizedString`).
+ * The result depends only on the text: languages, data and filters are looked up when the template runs.
+ */
+const compileTemplate = (text: string): Template => {
+    const segments: Template = [];
+
+    // Compiling runs no user code, so sharing the regex is safe. It never matches an empty string.
+    const regex = BASE_REGEX;
+    regex.lastIndex = 0;
+
+    let lastIndex = 0;
+    let match: RegExpExecArray | null;
+
+    while ((match = regex.exec(text)) !== null) {
+        pushLiteral(segments, text.slice(lastIndex, match.index));
+        lastIndex = regex.lastIndex;
+
+        const backslashes = match[1];
+        const openingBrackets = match[2];
+        let key = match[3];
+        let closingBrackets = match[5];
+
+        // An odd number of backslashes escapes the placeholder
+        if ((backslashes.length & 1) === 1) {
+            pushLiteral(segments, match[0].slice((backslashes.length + 1) / 2));
+            continue;
+        }
+
+        // Backslashes before the closing brackets belong to the key, unescaped
+        const escPos = closingBrackets.lastIndexOf('\\');
+        if (escPos !== -1) {
+            key += closingBrackets.slice(0, (escPos + 1) / 2);
+            closingBrackets = closingBrackets.slice(escPos + 1);
+        }
+
+        if (openingBrackets.length > closingBrackets.length) {
+            pushLiteral(segments, match[0]);
+            continue;
+        }
+
+        const isReference = openingBrackets.length === 1;
+
+        // The text starts with a `|`, so the first part is always empty
+        const filters = match[4] ? match[4].split('|').slice(1) : EMPTY_ARRAY;
+        const hasGender = isReference && filters.length > 0 && filters[0].slice(0, 2) === 'g:';
+
+        segments.push({
+            key: key,
+            dataPath: isReference ? null : key.split('.'),
+            genderKey: hasGender ? filters[0].slice(2) : null,
+            filters: filters,
+            prefix: backslashes.slice(backslashes.length / 2),
+            suffix: closingBrackets.slice(openingBrackets.length),
+        });
+    }
+
+    pushLiteral(segments, text.slice(lastIndex));
+
+    return segments;
+};
+
+/** Resolves a `{key}` reference, by gender when it has a `g:` filter. */
+const resolveReference = (placeholder: Placeholder, data: any): any => {
+    const key = placeholder.key;
+    const genderKey = placeholder.genderKey;
+
+    if (genderKey === null)
+        return i18n.t(key, data);
+
+    let gender: any = data && (genderKey in data) ? data[genderKey] : i18n.t(genderKey);
+
+    if (gender === null)
+        return i18n.t(key, data);
+
+    if (gender === 'male')
+        gender = 'm';
+    else if (gender === 'female')
+        gender = 'f';
+
+    let value: any = i18n.t(key + '.' + gender, data);
+    if (value === undefined) value = i18n.t(key + '.neutral', data);
+    if (value === undefined) value = i18n.t(key + '.', data);
+    if (value === undefined) value = i18n.t(key + '.m', data);
+    if (value === undefined) value = i18n.t(key + '.f', data);
+    return value;
+};
+
+/** Resolves a `{{data.path}}` placeholder. Missing values give an empty string. */
+const resolveData = (path: readonly string[], data: any): any => {
+    let value = data;
+    for (let i = 0, len = path.length; i < len && value; i++)
+        value = value[path[i]];
+
+    return value == null ? '' : value;
+};
+
+/** Runs a compiled template. */
+const runTemplate = (template: Template, data: any): string => {
+    let out = '';
+
+    for (let i = 0, count = template.length; i < count; i++) {
+        const segment = template[i];
+        if (typeof segment === 'string') {
+            out += segment;
+            continue;
+        }
+
+        let value = segment.dataPath ?
+            resolveData(segment.dataPath, data) :
+            resolveReference(segment, data);
+
+        const filters = segment.filters;
+        for (let f = 0, len = filters.length; f < len; f++) {
+            // Read on each iteration: a custom filter may switch the active language
+            const localeOptions = active!.options;
+            value = typeof localeOptions.filter === 'function' ?
+                localeOptions.filter(value, filters[f], filterValue) :
+                filterValue(value, filters[f]);
+        }
+
+        if (segment.suffix)
+            value = value + segment.suffix;
+
+        out += segment.prefix + value;
+    }
+
+    return out;
+};
+
+// Compiled templates, by their text. Shared by all languages.
+const templates = createBoundedCache<Template>();
 
 const i18n: I18nApi = {
 
@@ -471,7 +643,7 @@ const i18n: I18nApi = {
         // eslint-disable-next-line prefer-rest-params
         const args = arguments;
         let argIndex = 0,
-            keys: string[],
+            keys: readonly string[],
             locale: Loc,
             tryFallback = true,
             i: number,
@@ -483,21 +655,22 @@ const i18n: I18nApi = {
             if (key.length === 0) {
                 keys = EMPTY_ARRAY;
             } else {
-                keys = key.split('.');
+                keys = getCached(keyPaths, key, splitKeyPath, undefined);
             }
         } else if (typeof args[0] === 'object' && 'length' in args[0]) {
             keys = args[argIndex++];
         } else if (typeof args[0] === 'string' && typeof args[1] === 'string') {
             let arg: any;
-            keys = [];
+            const parts: string[] = [];
             for (len = args.length; argIndex < len; argIndex++) {
                 arg = args[argIndex];
                 if (typeof arg === 'string') {
-                    keys.push(arg);
+                    parts.push(arg);
                 } else {
                     break;
                 }
             }
+            keys = parts;
         }
 
         const options = args[argIndex];
@@ -959,27 +1132,25 @@ const i18n: I18nApi = {
             const parts = date.match(regex as RegExp);
             if (!parts) return null;
 
-            parts.splice(0, 1); // Remove main capture group 0
-
-            const now = new Date(),
-                nowYear = now.getFullYear();
+            const now = new Date();
             let year: number | null = null, month: number | null = null, day: number | null = null,
                 hours: number | null = null, hours12 = false, hoursTT: string, minutes: number | null = null,
                 seconds: number | null = null, milliseconds: number | null = null,
                 timezone: number | null = null;
 
-            let i = 0;
-            const len = parts.length;
             let part: string, tmp: number;
-            for (; i < len; i++) {
+
+            // Group 0 is the whole match, so group `i` belongs to part `i - 1`
+            for (let i = 1, len = parts.length; i < len; i++) {
                 part = parts[i];
                 if (part === undefined) continue;
 
-                switch (regexParts[i]) {
+                switch (regexParts[i - 1]) {
                     case 'yyyy':
                     case 'yy':
                         year = parseInt(part, 10);
                         if (year < 100) {
+                            const nowYear = now.getFullYear();
                             year += baseYear;
                             if (year - nowYear > 50) {
                                 year -= 100;
@@ -1330,95 +1501,13 @@ const i18n: I18nApi = {
 
         if (typeof value !== 'string') return value;
 
-        // Groups: preceding backslashes, opening brackets, key, filters (`|a|b`), closing brackets
-        value = value.replace(BASE_REGEX, function (
-            match: string,
-            precedingBackslahes: string,
-            openingBrackets: string,
-            key: string,
-            filters: any,
-            closingBrackets: string,
-        ) {
+        // Pass 1: placeholders
+        if (value.indexOf('{') !== -1)
+            value = runTemplate(getCached(templates, value, compileTemplate, undefined), data);
 
-            const escPos = closingBrackets.lastIndexOf('\\');
-            if (escPos !== -1) {
-                key += closingBrackets.substr(0, (escPos + 1) / 2);
-                closingBrackets = closingBrackets.substr(escPos + 1);
-            }
-
-            if ((precedingBackslahes.length & 1) === 1) {
-                return match.substr(precedingBackslahes.length - (precedingBackslahes.length - 1) / 2);
-            }
-
-            if (openingBrackets.length > closingBrackets.length) {
-                return match;
-            }
-
-            let value: any;
-            let i: number, len: number;
-
-            if (filters) {
-                filters = filters.length > 0 ? filters.split('|') : EMPTY_ARRAY;
-
-                // Remove first | split (always empty) so gender could be quickly matched
-                while (filters[0] === '')
-                    filters.shift();
-            }
-
-            if (openingBrackets.length === 1) {
-
-                let gender: string | null = null;
-                if (filters && filters[0][0] === 'g' && filters[0][1] === ':') {
-                    const genderKey = filters[0].substr(2);
-                    gender = data && (genderKey in data) ? data[genderKey] : i18n.t(genderKey);
-
-                    if (gender === 'male') {
-                        gender = 'm';
-                    } else if (gender === 'female') {
-                        gender = 'f';
-                    }
-                }
-
-                if (gender !== null) {
-                    value = i18n.t(key + '.' + gender, data);
-                    if (value === undefined) value = i18n.t(key + '.neutral', data);
-                    if (value === undefined) value = i18n.t(key + '.', data);
-                    if (value === undefined) value = i18n.t(key + '.m', data);
-                    if (value === undefined) value = i18n.t(key + '.f', data);
-                } else {
-                    value = i18n.t(key, data);
-                }
-
-            } else {
-
-                const keys = key.split('.');
-                value = data;
-                for (i = 0, len = keys.length; i < len && value; i++) {
-                    value = value[keys[i]];
-                }
-                if (value == null) {
-                    value = '';
-                }
-
-            }
-
-            for (i = 0, len = filters.length; i < len; i++) {
-                if (filters[i].length === 0) continue;
-                if (typeof active!.options.filter === 'function') {
-                    value = active!.options.filter(value, filters[i], filterValue);
-                } else {
-                    value = filterValue(value, filters[i]);
-                }
-            }
-
-            if (closingBrackets.length > openingBrackets.length) {
-                value = value + closingBrackets.substr(openingBrackets.length);
-            }
-
-            return (precedingBackslahes.length ?
-                precedingBackslahes.substr(precedingBackslahes.length / 2) :
-                '') + value;
-        });
+        // Pass 2: `t(...)` calls, including those created by pass 1
+        if (value.indexOf('t(') === -1)
+            return value;
 
         // Groups: the key (JSON string or bare), and optional JSON options
         value = value.replace(/t\(("[^"]+?"|'[^']+?'|[^,)]+?)(?:,\s*({.*?}))?\)/g, function (match: string, key: any, options: any) {
